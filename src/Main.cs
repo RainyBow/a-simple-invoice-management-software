@@ -52,8 +52,7 @@ internal sealed class MainWindow : Form
     private readonly Label empty = Theme.Label("拖入发票，或点击上方按钮导入 PDF 和图片", Theme.Emphasis, Theme.Muted);
     private readonly Button add = Theme.Button("＋  导入发票", 124, true);
     private readonly Button folder = Theme.Button("导入文件夹", 112);
-    private readonly Button edit = Theme.Button("核对发票", 101);
-    private readonly Button remove = Theme.Button("删除选中", 101);
+    private readonly Button remove = Theme.Button("删除已勾选", 116);
     private readonly Button print = Theme.Button("打印预览", 118, true);
     private readonly HashSet<Invoice> duplicates = new HashSet<Invoice>();
     private bool updating;
@@ -100,8 +99,7 @@ internal sealed class MainWindow : Form
         filter.SelectedIndexChanged += delegate { RefreshList(); };
         all.CheckedChanged += delegate { if (!updating) SelectVisible(all.Checked); };
         print.Click += delegate { OpenPrint(); };
-        edit.Click += delegate { EditCurrent(); };
-        remove.Click += delegate { DeleteSelected(); };
+        remove.Click += delegate { DeleteChecked(); };
         DragEnter += delegate(object sender, DragEventArgs e)
         {
             if (!busy && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
@@ -227,8 +225,11 @@ internal sealed class MainWindow : Form
             if (!TrySave()) { item.Included = prior; updating = true; row.Cells[0].Value = prior; updating = false; }
             UpdateSelection();
         };
-        grid.CellDoubleClick += delegate(object sender, DataGridViewCellEventArgs e) { if (e.RowIndex >= 0 && e.ColumnIndex > 0) EditCurrent(); };
-        grid.SelectionChanged += delegate { UpdateButtons(); };
+        grid.CellDoubleClick += delegate(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex >= 0 && e.ColumnIndex > 0)
+                ReviewInvoice((Invoice)grid.Rows[e.RowIndex].Tag);
+        };
         grid.CellPainting += DrawState;
         empty.AutoSize = false;
         empty.TextAlign = ContentAlignment.MiddleCenter;
@@ -264,9 +265,7 @@ internal sealed class MainWindow : Form
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var actions = Theme.Actions();
-        actions.Controls.AddRange(new Control[] { edit, remove });
-        panel.Controls.Add(actions, 0, 0);
+        panel.Controls.Add(remove, 0, 0);
         print.Margin = Padding.Empty;
         panel.Controls.Add(print, 2, 0);
         return panel;
@@ -353,9 +352,7 @@ internal sealed class MainWindow : Form
     {
         add.Enabled = folder.Enabled = grid.Enabled = search.Enabled = filter.Enabled = !busy;
         all.Enabled = !busy && grid.Rows.Count > 0;
-        print.Enabled = !busy && store.Items.Any(item => item.Included);
-        edit.Enabled = !busy && grid.SelectedRows.Count == 1;
-        remove.Enabled = !busy && grid.SelectedRows.Count > 0;
+        print.Enabled = remove.Enabled = !busy && store.Items.Any(item => item.Included);
     }
 
     private void SelectVisible(bool selected)
@@ -421,7 +418,7 @@ internal sealed class MainWindow : Form
     private async Task RefreshRecognition()
     {
         var outdated = store.Items.Where(item => item.RecognitionVersion < InvoiceImporter.RecognitionVersion &&
-            (!item.Reviewed || String.IsNullOrEmpty(item.Seller) && InvoiceFields.IsRailTicket(item.OcrText))).ToArray();
+            (!item.Reviewed || item.NeedsReview)).ToArray();
         if (outdated.Length == 0) return;
         busy = true;
         UpdateButtons();
@@ -446,10 +443,9 @@ internal sealed class MainWindow : Form
         }
     }
 
-    private void EditCurrent()
+    private void ReviewInvoice(Invoice item)
     {
-        if (busy || grid.SelectedRows.Count != 1) return;
-        var item = (Invoice)grid.SelectedRows[0].Tag;
+        if (busy) return;
         try
         {
             using (var dialog = new ReviewWindow(item, store.ImagePath(item), store.Items))
@@ -473,14 +469,25 @@ internal sealed class MainWindow : Form
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "无法打开票面"); }
     }
 
-    private void DeleteSelected()
+    private void DeleteChecked()
     {
-        var items = grid.SelectedRows.Cast<DataGridViewRow>().Select(row => (Invoice)row.Tag).ToArray();
-        if (items.Length == 0 || MessageBox.Show(this, "从发票列表删除选中的 " + items.Length + " 条记录？",
-            "删除发票记录", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        if (busy) return;
+        var items = store.Items.Where(item => item.Included).ToArray();
+        if (items.Length == 0) return;
+        string preview = String.Join("\n", items.Take(5).Select(item => item.Source));
+        if (items.Length > 5) preview += "\n还有 " + (items.Length - 5) + " 条";
+        int hidden = items.Length - grid.Rows.Cast<DataGridViewRow>().Count(row => row.Visible && ((Invoice)row.Tag).Included);
+        string scope = hidden > 0 ? "\n其中 " + hidden + " 条被当前筛选隐藏。" : "";
+        if (MessageBox.Show(this, "删除全部已勾选的 " + items.Length + " 条记录？" + scope + "\n\n" + preview,
+            "删除发票记录", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
         var previous = store.Items.ToArray();
         store.Items.RemoveAll(items.Contains);
-        if (TrySave()) foreach (var item in items) store.DiscardImage(item);
+        if (TrySave())
+        {
+            foreach (var item in items) store.DiscardImage(item);
+            status.Text = "已删除 " + items.Length + " 条记录";
+        }
         else { store.Items.Clear(); store.Items.AddRange(previous); }
         RefreshList();
     }

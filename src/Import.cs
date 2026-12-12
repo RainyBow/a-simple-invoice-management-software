@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Windows.Data.Pdf;
 using Windows.Globalization;
@@ -15,10 +16,11 @@ using Windows.Storage.Streams;
 
 internal sealed class InvoiceImporter
 {
-    public const int RecognitionVersion = 2;
+    public const int RecognitionVersion = 3;
     private const int ImageLimit = 3000;
     private readonly InvoiceStore store;
     private readonly OcrEngine engine;
+    private readonly OcrEngine digitEngine;
     public readonly string Warning;
 
     public InvoiceImporter(InvoiceStore store)
@@ -35,6 +37,12 @@ internal sealed class InvoiceImporter
             }
         }
         catch (Exception ex) { Warning = "Windows OCR 无法启动：" + ex.Message; }
+        try
+        {
+            var english = new Language("en-US");
+            if (OcrEngine.IsLanguageSupported(english)) digitEngine = OcrEngine.TryCreateFromLanguage(english);
+        }
+        catch (Exception) { /* The localized recognizer can still read the heading. */ }
     }
 
     public async Task<List<Invoice>> Import(string path, Action<int, int> report)
@@ -165,21 +173,22 @@ internal sealed class InvoiceImporter
         var previous = new Invoice();
         if (!String.IsNullOrEmpty(item.OcrText)) InvoiceFields.Read(previous, item.OcrText);
         if (String.IsNullOrEmpty(fields.OcrText)) fields.OcrText = previous.OcrText;
-        Merge(fields, previous);
-        if (!item.IsAttachment && MissingFields(fields) && engine != null)
+        if (!item.IsAttachment && MissingFields(fields) && engine != null && File.Exists(store.ImagePath(item)))
         {
             using (var bitmap = new Bitmap(store.ImagePath(item)))
             {
                 Invoice recognized = await RecognizeFields(bitmap);
                 Merge(fields, recognized);
-                if (String.IsNullOrEmpty(fields.OcrText)) fields.OcrText = recognized.OcrText;
+                if (!String.IsNullOrEmpty(recognized.OcrText) && recognized.OcrText != fields.OcrText)
+                    fields.OcrText = String.IsNullOrEmpty(fields.OcrText) ? recognized.OcrText : fields.OcrText + "\n\n" + recognized.OcrText;
             }
         }
+        Merge(fields, previous);
         Merge(fields, item);
         if (item.Reviewed)
         {
-            if (String.IsNullOrEmpty(item.Seller) && (fields.Seller ?? "").StartsWith("火车票--", StringComparison.Ordinal))
-                item.Seller = fields.Seller;
+            Merge(item, fields);
+            item.OcrText = fields.OcrText;
             item.RecognitionVersion = RecognitionVersion;
             return;
         }
@@ -206,29 +215,84 @@ internal sealed class InvoiceImporter
                 if (rotation == 0 || Score(fields) > Score(best)) best = fields;
                 if (Score(best) >= 7) break;
             }
+        }
+        if (MissingFields(best))
+            await ReadElectronicInvoiceRegions(bitmap, best);
+        return best;
+    }
+
+    private async Task ReadElectronicInvoiceRegions(Bitmap bitmap, Invoice best)
+    {
+        using (Bitmap upright = (Bitmap)bitmap.Clone())
+        {
+            upright.RotateFlip((RotateFlipType)best.Page);
+            double aspect = (double)upright.Width / upright.Height;
+            if (aspect < 1.35 || aspect > 1.70 || InvoiceFields.IsRailTicket(best.OcrText))
+            {
+                await ReadGenericHeading(upright, best);
+                return;
+            }
+
+            string heading = await RecognizeRegion(upright, .728, .053, .98, .163, 5, engine);
+            string compact = Regex.Replace(heading, @"\s+", "");
+            if (!compact.Contains("发票号码") || !Regex.IsMatch(compact, @"开票日期|开日期"))
+            {
+                await ReadGenericHeading(upright, best);
+                return;
+            }
+            var header = new Invoice();
+            InvoiceFields.Read(header, heading);
+
             if (String.IsNullOrEmpty(best.Number))
             {
-                // Cropping removes the nearby QR code and body text when OCR needs a second look at the heading.
-                using (Bitmap upright = OcrSample(bitmap, (int)OcrEngine.MaxImageDimension))
+                best.Number = header.Number;
+                if (String.IsNullOrEmpty(best.Number) && digitEngine != null)
                 {
-                    upright.RotateFlip((RotateFlipType)best.Page);
-                    int left = upright.Width / 2;
-                    var bounds = new Rectangle(left, 0, upright.Width - left, Math.Max(1, upright.Height / 5));
-                    using (Bitmap heading = upright.Clone(bounds, PixelFormat.Format24bppRgb))
-                    {
-                        var headingFields = new Invoice();
-                        InvoiceFields.Read(headingFields, await Recognize(heading));
-                        if (!String.IsNullOrEmpty(headingFields.Number)) best.Number = headingFields.Number;
-                    }
+                    string number = await RecognizeRegion(upright, .802, .066, .97, .113, 3, digitEngine);
+                    Match digits = Regex.Match(Regex.Replace(number, @"\s+", ""), @"^[^\d\p{L}]*([0-9]{20})[^\d\p{L}]*$");
+                    if (digits.Success) best.Number = digits.Groups[1].Value;
                 }
             }
+
+            if (String.IsNullOrEmpty(best.Date))
+            {
+                string date = await RecognizeRegion(upright, .80, .111, .97, .156, 5, engine);
+                best.Date = header.Date ?? InvoiceFields.ReadIssueDate(date);
+            }
+
+            string seller = await RecognizeRegion(upright, .531, .215, .975, .292, 5, engine);
+            Match name = Regex.Match(Regex.Replace(seller.Normalize(System.Text.NormalizationForm.FormKC), @"[^\S\n]+", ""),
+                @"^名称[:!]([\p{L}0-9()·&、\-]{2,70})$", RegexOptions.Multiline);
+            if (name.Success) best.Seller = name.Groups[1].Value;
         }
-        return best;
+    }
+
+    private async Task ReadGenericHeading(Bitmap upright, Invoice best)
+    {
+        if (!String.IsNullOrEmpty(best.Number)) return;
+        string text = await RecognizeRegion(upright, .5, 0, 1, .2, 2, engine);
+        var heading = new Invoice();
+        InvoiceFields.Read(heading, text);
+        best.Number = heading.Number;
+    }
+
+    private async Task<string> RecognizeRegion(Bitmap bitmap, double left, double top, double right, double bottom,
+        int scale, OcrEngine recognizer)
+    {
+        var source = Rectangle.FromLTRB((int)(bitmap.Width * left), (int)(bitmap.Height * top),
+            (int)(bitmap.Width * right), (int)(bitmap.Height * bottom));
+        const int padding = 22;
+        float fit = Math.Min(scale, ((int)OcrEngine.MaxImageDimension - padding * 2f) / Math.Max(source.Width, source.Height));
+        int width = Math.Max(1, (int)(source.Width * fit)), height = Math.Max(1, (int)(source.Height * fit));
+        using (Bitmap crop = bitmap.Clone(source, PixelFormat.Format24bppRgb))
+        using (Bitmap sample = OcrResize.Enlarge(crop, width, height, padding))
+            return await Recognize(sample, recognizer);
     }
 
     private static bool MissingFields(Invoice invoice)
     {
-        return !invoice.Amount.HasValue || String.IsNullOrEmpty(invoice.Number) || String.IsNullOrEmpty(invoice.Seller);
+        return !invoice.Amount.HasValue || String.IsNullOrEmpty(invoice.Number) ||
+            String.IsNullOrEmpty(invoice.Date) || String.IsNullOrEmpty(invoice.Seller);
     }
 
     private static void Merge(Invoice target, Invoice fallback)
@@ -246,7 +310,7 @@ internal sealed class InvoiceImporter
         return Normalize(bitmap, Math.Min(limit, Math.Max(1800, longest)), true);
     }
 
-    private async Task<string> Recognize(Bitmap bitmap)
+    private async Task<string> Recognize(Bitmap bitmap, OcrEngine recognizer = null)
     {
         using (var bytes = new MemoryStream())
         {
@@ -258,7 +322,7 @@ internal sealed class InvoiceImporter
                 using (SoftwareBitmap image = await decoder.GetSoftwareBitmapAsync(
                     BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore).AsTask())
                 {
-                    OcrResult result = await engine.RecognizeAsync(image).AsTask();
+                    OcrResult result = await (recognizer ?? engine).RecognizeAsync(image).AsTask();
                     var lines = result.Lines.OrderBy(line => line.Words.Count == 0 ? 0 : line.Words[0].BoundingRect.Top)
                         .Select(line => line.Text);
                     return String.Join("\n", lines);

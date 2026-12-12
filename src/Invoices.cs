@@ -34,7 +34,8 @@ public sealed class Invoice
     public string Source { get { return FileName + (Page > 0 ? " · 第 " + Page + " 页" : ""); } }
     public bool IsAttachment { get { return AttachmentOverride ?? DetectedAttachment; } }
     public decimal? BillableAmount { get { return IsAttachment ? null : Amount; } }
-    public bool NeedsReview { get { return !IsAttachment && (!Amount.HasValue || (!Reviewed && (String.IsNullOrEmpty(Number) || !String.IsNullOrEmpty(OcrWarning)))); } }
+    public bool NeedsReview { get { return !IsAttachment && (!Amount.HasValue || String.IsNullOrEmpty(Number) ||
+        String.IsNullOrEmpty(Date) || String.IsNullOrEmpty(Seller) || (!Reviewed && !String.IsNullOrEmpty(OcrWarning))); } }
     public string ReviewReason
     {
         get
@@ -42,7 +43,9 @@ public sealed class Invoice
             if (!NeedsReview) return "";
             var reasons = new List<string>();
             if (!Amount.HasValue) reasons.Add("金额未识别");
-            if (!Reviewed && String.IsNullOrEmpty(Number)) reasons.Add("发票号码未识别");
+            if (String.IsNullOrEmpty(Number)) reasons.Add("发票号码未识别");
+            if (String.IsNullOrEmpty(Date)) reasons.Add("开票日期未识别");
+            if (String.IsNullOrEmpty(Seller)) reasons.Add("销售方未识别");
             if (!Reviewed && !String.IsNullOrEmpty(OcrWarning)) reasons.Add(OcrWarning);
             return String.Join("、", reasons);
         }
@@ -106,6 +109,7 @@ internal static class InvoiceFields
 {
     private const string Money = @"[+\-−－]?[¥￥]?[+\-−－]?\d[\d,，]*\.\d{2}(?!\d)";
     private static readonly Regex DatePattern = new Regex(@"(20\d{2})[年./-](\d{1,2})[月./-](\d{1,2})日?");
+    private static readonly Regex IssueDatePattern = new Regex(@"开票日期[:：·.]*(?:\n)?");
     private static readonly Regex NumberPattern = new Regex(@"(?:发票号码|票据号码|票号)[:·.]*\n?[:·.]*(\d{20}|\d{8})(?!\d)");
     private static readonly Regex CodePattern = new Regex(@"发票代码[:：]?(?:\n)?(\d{12}|\d{10})(?!\d)");
 
@@ -115,16 +119,24 @@ internal static class InvoiceFields
         string compact = Regex.Replace(text.Normalize(NormalizationForm.FormKC), @"[^\S\r\n]+", "").Replace("\r", "");
         item.Number = NumberPattern.Match(compact).Groups[1].Value;
         item.Code = CodePattern.Match(compact).Groups[1].Value;
-        Match date = DatePattern.Match(compact);
-        DateTime issue;
-        if (date.Success && DateTime.TryParseExact(date.Groups[1].Value + "-" + date.Groups[2].Value + "-" +
-            date.Groups[3].Value, "yyyy-M-d", CultureInfo.InvariantCulture, DateTimeStyles.None, out issue))
-            item.Date = issue.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-
+        item.Date = ReadIssueDate(compact);
         item.Seller = ReadSeller(compact);
         string amounts = Regex.Replace(compact, @"(?<=\d)[·•‧。．](?=\d)", ".");
         amounts = Regex.Replace(amounts, @"(?<=\d)&(?=\d{2}(?!\d))", ".");
         item.Amount = ReadAmount(amounts, textLayer);
+    }
+
+    public static string ReadIssueDate(string text)
+    {
+        string compact = Regex.Replace(text.Normalize(NormalizationForm.FormKC), @"[^\S\n]+", "");
+        Match label = IssueDatePattern.Match(compact);
+        Match date = label.Success ? DatePattern.Match(compact.Substring(label.Index + label.Length)) : DatePattern.Match(compact);
+        DateTime issue;
+        if (date.Success && (!label.Success || date.Index == 0) &&
+            DateTime.TryParseExact(date.Groups[1].Value + "-" + date.Groups[2].Value + "-" +
+            date.Groups[3].Value, "yyyy-M-d", CultureInfo.InvariantCulture, DateTimeStyles.None, out issue))
+            return issue.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        return null;
     }
 
     private static string ReadSeller(string text)
@@ -137,15 +149,16 @@ internal static class InvoiceFields
 
         const string value = @"([\p{L}\d（）()·&、\-]{2,70}?)";
         const string end = @"(?=(?:(?:购(?:买方|方)?|销售方|销方|销)?名称[:!]|统一社会信用|纳税人识别号|地址|电话|$|\n))";
-        Match explicitName = Regex.Match(text, @"(?:销售方|销方|销|收款方)(?:信息)?(?:[:!]?\n?名称[:!]|:)\n?" + value + end);
-        if (explicitName.Success) return explicitName.Groups[1].Value;
-
+        // Both labels on a single row identify the buyer on the left and seller on the right.
         foreach (string row in text.Split('\n'))
         {
             var names = Regex.Matches(row, @"(?<!项目)(?:(购(?:买方|方)?)?名称)[:!]" + value + end);
             if (names.Count == 2 && !names[1].Groups[1].Success)
                 return names[1].Groups[2].Value;
         }
+
+        Match explicitName = Regex.Match(text, @"(?:(?:销售方|销方|收款方)(?:信息)?(?:[:!]?\n?名称[:!]|:)|(?<!购)销名称[:!])\n?" + value + end);
+        if (explicitName.Success) return explicitName.Groups[1].Value;
 
         Match buyer = Regex.Match(text, @"购(?:买方|方)?名称[:!]" + value + end);
         var unlabelled = Regex.Matches(text, @"^名称[:!]" + value + end, RegexOptions.Multiline);
